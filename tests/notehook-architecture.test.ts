@@ -1,9 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  assembleNotehookPrompt,
   buildKnowledgeCatalogueSection,
   buildPinnedKnowledgeSection,
-  buildDynamicReferencedSection,
   generateNotehookResponse,
   getReferencedPagesFromPrompt,
   expandKnowledgePage,
@@ -345,9 +345,9 @@ describe('AI Notehook Architecture & Prefix Caching Tests', () => {
       });
     }
 
-    // 1. Mentioning @m5 (which is inside the 12-turn active verbatim buffer)
+    // 1. Mentioning @m10 (which is inside the active 8-15 turn verbatim buffer: m9..m16)
     const resultRecent = await generateNotehookResponse(
-      'What did you say in [@m5]?',
+      'What did you say in [@m10]?',
       [],
       dummySettings,
       undefined,
@@ -355,11 +355,11 @@ describe('AI Notehook Architecture & Prefix Caching Tests', () => {
       messages,
       []
     );
-    // Since m5 is already present verbatim in active history, it must NOT be duplicate-injected into Tier 4
+    // Since m10 is already present verbatim in active history, it must NOT be duplicate-injected into Tier 4
     assert.equal(
       resultRecent.injectedContext,
       undefined,
-      'Recent message m5 must not be re-injected since it is already in verbatim history'
+      'Recent message m10 must not be re-injected since it is already in verbatim history'
     );
 
     // 2. Mentioning @m1 (which is turn 1, outside the 15-turn buffer)
@@ -1057,6 +1057,60 @@ describe('AI Notehook Architecture & Prefix Caching Tests', () => {
 
     assert.ok(turn3Result.injectedContext, 'Modified todo must be re-injected with updated status');
     assert.match(turn3Result.injectedContext, /\[Status: COMPLETED \/ DONE\]/);
+  });
+
+  it('23. 8-by-8 chunked eviction preserves byte-for-byte contents prefix and stable absolute turn IDs', () => {
+    const makeTurns = (count: number): Page[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const n = idx + 1;
+        return {
+          id: `msg-${n}`,
+          short_id: `m${n}`,
+          type: 'message',
+          role: 'assistant',
+          title: `Topic ${n}`,
+          user_prompt: `Question for turn ${n}`,
+          content: `Response for turn ${n}`,
+          created_at: new Date(Date.UTC(2026, 8, 20, 10, n, 0)).toISOString(),
+        };
+      });
+
+    const knowledge = samplePages.filter((p) => p.type !== 'message');
+
+    // At 13, 14, 15 completed turns: no eviction yet, prefix stays 100% identical
+    const p13 = assembleNotehookPrompt('Follow-up 14', [], [...knowledge, ...makeTurns(13)], ['page-auth']);
+    const p14 = assembleNotehookPrompt('Follow-up 15', [], [...knowledge, ...makeTurns(14)], ['page-auth']);
+    const p15 = assembleNotehookPrompt('Follow-up 16', [], [...knowledge, ...makeTurns(15)], ['page-auth']);
+
+    assert.equal(p13.evictedTurnCount, 0);
+    assert.equal(p14.evictedTurnCount, 0);
+    assert.equal(p15.evictedTurnCount, 0);
+    assert.equal(p13.cachedSystemPrompt, p15.cachedSystemPrompt);
+    // First 26 content entries (13 completed turns * 2 roles) must match byte-for-byte
+    assert.deepEqual(p13.geminiContents.slice(0, 26), p14.geminiContents.slice(0, 26));
+    assert.deepEqual(p14.geminiContents.slice(0, 28), p15.geminiContents.slice(0, 28));
+
+    // At 16 completed turns: evicts first chunk of 8 (m1..m8), keeps m9..m16 with stable [Turn 9] label
+    const p16 = assembleNotehookPrompt('Follow-up 17', [], [...knowledge, ...makeTurns(16)], ['page-auth']);
+    const p20 = assembleNotehookPrompt('Follow-up 21', [], [...knowledge, ...makeTurns(20)], ['page-auth']);
+    const p23 = assembleNotehookPrompt('Follow-up 24', [], [...knowledge, ...makeTurns(23)], ['page-auth']);
+
+    assert.equal(p16.evictedTurnCount, 8);
+    assert.equal(p16.activeTurnCount, 8);
+    assert.match(p16.geminiContents[0].parts[0].text, /^\[Turn 9 \| msg: m9\]/);
+    assert.match(p16.geminiContents[p16.geminiContents.length - 1].parts[0].text, /^\[Turn 17 \(current\)\]/);
+
+    // Turns 17 -> 21 -> 24 (16..23 completed turns) stay byte-for-byte prefix identical for 8 turns until turn 24
+    assert.equal(p20.evictedTurnCount, 8);
+    assert.equal(p23.evictedTurnCount, 8);
+    assert.deepEqual(p16.geminiContents.slice(0, 16), p20.geminiContents.slice(0, 16));
+    assert.deepEqual(p20.geminiContents.slice(0, 24), p23.geminiContents.slice(0, 24));
+
+    // At 24 completed turns: evicts second chunk of 8 (m1..m16), keeps m17..m24 with stable [Turn 17] label
+    const p24 = assembleNotehookPrompt('Follow-up 25', [], [...knowledge, ...makeTurns(24)], ['page-auth']);
+    assert.equal(p24.evictedTurnCount, 16);
+    assert.equal(p24.activeTurnCount, 8);
+    assert.match(p24.geminiContents[0].parts[0].text, /^\[Turn 17 \| msg: m17\]/);
   });
 });
 

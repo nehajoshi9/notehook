@@ -1,22 +1,6 @@
 import { Page, AISettings, Mention } from './types';
 import { parseNotehookMarkup } from './notehook-parser';
 
-export function getTopRecentEntityTitles(entities: Page[], mentions: Mention[] = []): string[] {
-  const getRecency = (e: Page): number => {
-    let maxTime = new Date(e.created_at || 0).getTime();
-    for (const m of mentions) {
-      if (m.target_page_id === e.id || m.source_page_id === e.id) {
-        const t = new Date(m.created_at || 0).getTime();
-        if (t > maxTime) maxTime = t;
-      }
-    }
-    return maxTime;
-  };
-
-  const sorted = [...entities].sort((a, b) => getRecency(b) - getRecency(a));
-  return sorted.slice(0, 25).map((e) => e.title);
-}
-
 interface TrieNode {
   children: Map<string, TrieNode>;
   page?: Page;
@@ -233,45 +217,6 @@ export function getReferencedPagesFromPrompt(prompt: string, allPages: Page[] = 
   }
 
   return Array.from(referencedMap.values());
-}
-
-export function buildReferencedContextSystemPromptSection(referencedPages: Page[]): string {
-  if (!referencedPages || referencedPages.length === 0) return '';
-
-  const blocks = referencedPages.map((page) => {
-    let pageContent = (page.content || '').trim();
-    let versionLabel = '';
-    // For versioned entity pages, append either the specified version or the active / canonical version content
-    if (page.type === 'entity' && page.versions && page.versions.length > 0) {
-      if (page.target_version_num !== undefined) {
-        const specifiedVersion = page.versions.find(
-          (v) => v.version_num === page.target_version_num || v.title.toLowerCase() === `v${page.target_version_num}`
-        ) || page.versions[page.target_version_num - 1];
-
-        if (specifiedVersion) {
-          versionLabel = `.${specifiedVersion.version_num}`;
-          if (specifiedVersion.content) {
-            pageContent = `${pageContent}\n\n[Version ${specifiedVersion.version_num} "${specifiedVersion.title}"]: ${specifiedVersion.content.trim()}`;
-          }
-        }
-      } else {
-        const canonicalVersion = page.versions.find(
-          (v) => v.id === page.canonical_version_id || v.is_canonical
-        );
-        const activeVersion = canonicalVersion || page.versions[page.versions.length - 1];
-        if (activeVersion && activeVersion.content) {
-          pageContent = `${pageContent}\n\n[Active Version "${activeVersion.title}"]: ${activeVersion.content.trim()}`;
-        }
-      }
-    }
-
-    const shortIdStr = page.short_id ? ` (ID: ${page.short_id})` : '';
-    const userPromptMeta = page.user_prompt ? `\nUser Prompt Framing: "${page.user_prompt}"` : '';
-
-    return `--- REFERENCED PAGE: [@${page.title}${versionLabel}]${shortIdStr} [type: ${page.type}] ---${userPromptMeta}\nContent:\n${pageContent}`;
-  });
-
-  return `\n\n=== REFERENCED CONTEXT FOR THIS TURN ===\nThe user's prompt in this turn explicitly references the following workspace page(s). Use this injected context to inform your answer:\n\n${blocks.join('\n\n')}\n=== END REFERENCED CONTEXT ===`;
 }
 
 export function buildPinnedKnowledgeSection(allPages: Page[], pinnedPageIds: string[] = []): string {
@@ -516,15 +461,60 @@ export function buildDynamicReferencedSection(
   return `=== REFERENCED CONTEXT FOR THIS TURN ===\n${blocks.join('\n\n')}\n=== END REFERENCED CONTEXT ===`;
 }
 
-export async function generateNotehookResponse(
+export interface TokenUsageMetadata {
+  promptTokenCount: number;
+  cachedContentTokenCount: number;
+  candidatesTokenCount: number;
+  totalTokenCount: number;
+  model?: string;
+}
+
+export interface AssembledNotehookPrompt {
+  cachedSystemPrompt: string;
+  geminiContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  openAiMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+  dynamicRefSection: string;
+  dynamicRefSectionBase: string;
+  currentReferencedPageIds: string[];
+  evictedTurnCount: number;
+  activeTurnCount: number;
+}
+
+export const MIN_VERBATIM_TURNS = 8;
+export const EVICTION_CHUNK_SIZE = 8;
+
+function extractGeminiUsage(raw: any, modelName: string): TokenUsageMetadata | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  return {
+    promptTokenCount: Number(raw.promptTokenCount) || 0,
+    cachedContentTokenCount: Number(raw.cachedContentTokenCount) || 0,
+    candidatesTokenCount: Number(raw.candidatesTokenCount) || 0,
+    totalTokenCount: Number(raw.totalTokenCount) || 0,
+    model: modelName,
+  };
+}
+
+function mergeTokenUsage(
+  a?: TokenUsageMetadata,
+  b?: TokenUsageMetadata
+): TokenUsageMetadata | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    promptTokenCount: a.promptTokenCount + b.promptTokenCount,
+    cachedContentTokenCount: a.cachedContentTokenCount + b.cachedContentTokenCount,
+    candidatesTokenCount: a.candidatesTokenCount + b.candidatesTokenCount,
+    totalTokenCount: a.totalTokenCount + b.totalTokenCount,
+    model: b.model || a.model,
+  };
+}
+
+export function assembleNotehookPrompt(
   userPrompt: string,
   existingEntities: Page[],
-  aiSettings: AISettings,
-  onChunk?: (chunk: string) => void,
-  mentions: Mention[] = [],
   allPages: Page[] = [],
   pinnedPageIds: string[] = []
-): Promise<{ text: string; parsedItems: ReturnType<typeof parseNotehookMarkup>; injectedContext?: string; referencedPageIds?: string[] }> {
+): AssembledNotehookPrompt {
   // TIER 1: Invariant System Contract (100% frozen)
   const baseSystemPrompt = `Role: Engineering intelligence engine for Notehook, a Git-backed architectural workspace. Human reviews and commits all state.
 
@@ -572,12 +562,17 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
   // CACHED SYSTEM PREFIX: Tier 1 (Contract) + Tier 2 (Catalogue) + Tier 3 (Pinned)
   const cachedSystemPrompt = `${baseSystemPrompt}${catalogueSection}${pinnedSection}`;
 
-  // TIER 5: Verbatim Conversation History (Last 15 completed turns)
-  const MAX_VERBATIM_TURNS = 12;
-  const pastTurns = allPages
+  // TIER 5: Verbatim Conversation History with 8-by-8 chunked eviction & stable absolute turn IDs
+  // Keeps 8-15 turns: evicts in EVICTION_CHUNK_SIZE (8) chunks once history reaches MIN_VERBATIM_TURNS + EVICTION_CHUNK_SIZE (16)
+  // so leading `contents` turns remain byte-for-byte identical for 7/8 turns (87.5% steady-state prefix stability).
+  const allCompletedTurns = allPages
     .filter((p) => p.type === 'message' && p.user_prompt?.trim() && p.content?.trim())
-    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
-    .slice(-MAX_VERBATIM_TURNS);
+    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
+  const evictedTurnCount = allCompletedTurns.length >= MIN_VERBATIM_TURNS + EVICTION_CHUNK_SIZE
+    ? Math.floor((allCompletedTurns.length - MIN_VERBATIM_TURNS) / EVICTION_CHUNK_SIZE) * EVICTION_CHUNK_SIZE
+    : 0;
+  const pastTurns = allCompletedTurns.slice(evictedTurnCount);
 
   // Extract all referenced pages in current prompt
   const allReferenced = getReferencedPagesFromPrompt(userPrompt, allPages.length > 0 ? allPages : existingEntities);
@@ -696,15 +691,15 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
       ? `${turnInjected}\n\n${turn.user_prompt!.trim()}`
       : turn.user_prompt!.trim();
 
-    // Label each history turn so the model can refer back to it by number or ID.
-    // Format: [Turn N | msg: <short_id>] — short_id is the human-readable page handle.
+    // Use stable absolute turn numbers so chunked eviction never renumbers surviving turns.
+    const absoluteTurnNumber = evictedTurnCount + turnIdx + 1;
     const turnLabel = turn.short_id
-      ? `[Turn ${turnIdx + 1} | msg: ${turn.short_id}]`
-      : `[Turn ${turnIdx + 1}]`;
+      ? `[Turn ${absoluteTurnNumber} | msg: ${turn.short_id}]`
+      : `[Turn ${absoluteTurnNumber}]`;
 
     return {
       turnLabel,
-      turnNumber: turnIdx + 1,
+      turnNumber: absoluteTurnNumber,
       userText: `${turnLabel}\n${userBody}`,
       modelText: turn.content.trim(),
     };
@@ -723,7 +718,8 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
   // content to the exact labeled turn it appeared in (e.g. "[Turn 3 | msg: M-42]").
   const messageTurnLabels = new Map<string, string>();
   for (const [i, turn] of pastTurns.entries()) {
-    const label = turn.short_id ? `[Turn ${i + 1} | msg: ${turn.short_id}]` : `[Turn ${i + 1}]`;
+    const absoluteTurnNumber = evictedTurnCount + i + 1;
+    const label = turn.short_id ? `[Turn ${absoluteTurnNumber} | msg: ${turn.short_id}]` : `[Turn ${absoluteTurnNumber}]`;
     messageTurnLabels.set(turn.id, label);
   }
 
@@ -767,8 +763,8 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
     });
   }
 
-  // TIER 6: Current User Turn — labeled as Turn N (current) so the model knows its position
-  const currentTurnNumber = processedPastTurns.length + 1;
+  // TIER 6: Current User Turn — labeled with stable absolute Turn N (current)
+  const currentTurnNumber = allCompletedTurns.length + 1;
   const currentTurnLabel = `[Turn ${currentTurnNumber} (current)]`;
   const currentUserBody = dynamicRefSection
     ? `${dynamicRefSection}\n\n${userPrompt.trim()}`
@@ -798,6 +794,42 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
     role: 'user',
     content: finalTurnText, // already labeled as [Turn N (current)] above
   });
+
+  return {
+    cachedSystemPrompt,
+    geminiContents,
+    openAiMessages,
+    dynamicRefSection,
+    dynamicRefSectionBase,
+    currentReferencedPageIds,
+    evictedTurnCount,
+    activeTurnCount: processedPastTurns.length,
+  };
+}
+
+export async function generateNotehookResponse(
+  userPrompt: string,
+  existingEntities: Page[],
+  aiSettings: AISettings,
+  onChunk?: (chunk: string) => void,
+  mentions: Mention[] = [],
+  allPages: Page[] = [],
+  pinnedPageIds: string[] = []
+): Promise<{
+  text: string;
+  parsedItems: ReturnType<typeof parseNotehookMarkup>;
+  injectedContext?: string;
+  referencedPageIds?: string[];
+  usageMetadata?: TokenUsageMetadata;
+}> {
+  const {
+    cachedSystemPrompt,
+    geminiContents,
+    openAiMessages,
+    dynamicRefSection,
+    dynamicRefSectionBase,
+    currentReferencedPageIds,
+  } = assembleNotehookPrompt(userPrompt, existingEntities, allPages, pinnedPageIds);
 
   const apiKey = aiSettings.apiKey || process.env.NEXT_PUBLIC_GEMINI_API_KEY || process.env.GEMINI_API_KEY;
   const effectiveProvider = (aiSettings.provider === 'simulated' && apiKey) ? 'gemini' : aiSettings.provider;
@@ -863,6 +895,7 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
           const decoder = new TextDecoder();
           let fullText = '';
           let toolCallToExecute: { name: string; args: any } | null = null;
+          let firstUsage: TokenUsageMetadata | undefined;
 
           if (reader) {
             let sseBuffer = '';
@@ -879,6 +912,9 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
                 if (trimmed.startsWith('data: ')) {
                   try {
                     const json = JSON.parse(trimmed.substring(6));
+                    if (json.usageMetadata) {
+                      firstUsage = extractGeminiUsage(json.usageMetadata, model);
+                    }
                     const parts = json.candidates?.[0]?.content?.parts || [];
                     for (const part of parts) {
                       if (part.text) {
@@ -899,6 +935,9 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
             if (sseBuffer.trim().startsWith('data: ')) {
               try {
                 const json = JSON.parse(sseBuffer.trim().substring(6));
+                if (json.usageMetadata) {
+                  firstUsage = extractGeminiUsage(json.usageMetadata, model);
+                }
                 const parts = json.candidates?.[0]?.content?.parts || [];
                 for (const part of parts) {
                   if (part.text) {
@@ -912,6 +951,8 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
               } catch (e) {}
             }
           }
+
+          let combinedUsage = firstUsage;
 
           // Handle function tool call if requested by model
           if (toolCallToExecute && toolCallToExecute.name === 'expand_knowledge_page') {
@@ -960,6 +1001,7 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
             if (secondRes.ok) {
               const secondReader = secondRes.body?.getReader();
               let secondFullText = '';
+              let secondUsage: TokenUsageMetadata | undefined;
               if (secondReader) {
                 let sseBuffer = '';
                 while (true) {
@@ -974,6 +1016,9 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
                     if (trimmed.startsWith('data: ')) {
                       try {
                         const json = JSON.parse(trimmed.substring(6));
+                        if (json.usageMetadata) {
+                          secondUsage = extractGeminiUsage(json.usageMetadata, model);
+                        }
                         const textPart = json.candidates?.[0]?.content?.parts?.[0]?.text || '';
                         if (textPart) {
                           secondFullText += textPart;
@@ -986,6 +1031,9 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
                 if (sseBuffer.trim().startsWith('data: ')) {
                   try {
                     const json = JSON.parse(sseBuffer.trim().substring(6));
+                    if (json.usageMetadata) {
+                      secondUsage = extractGeminiUsage(json.usageMetadata, model);
+                    }
                     const textPart = json.candidates?.[0]?.content?.parts?.[0]?.text || '';
                     if (textPart) {
                       secondFullText += textPart;
@@ -994,6 +1042,7 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
                   } catch (e) {}
                 }
               }
+              combinedUsage = mergeTokenUsage(firstUsage, secondUsage);
               if (secondFullText) {
                 fullText = secondFullText;
               }
@@ -1007,6 +1056,7 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
               parsedItems,
               injectedContext: dynamicRefSectionBase || undefined,
               referencedPageIds: currentReferencedPageIds.length > 0 ? currentReferencedPageIds : undefined,
+              usageMetadata: combinedUsage,
             };
           }
         }
@@ -1033,6 +1083,7 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
         if (fallbackRes.ok) {
           const data = await fallbackRes.json();
           const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          const fallbackUsage = extractGeminiUsage(data.usageMetadata, model);
           if (text) {
             if (onChunk) onChunk(text);
             const parsedItems = parseNotehookMarkup(text, existingEntities);
@@ -1041,6 +1092,7 @@ CONTRAST EXAMPLES (BEHAVIOR TARGETS):
               parsedItems,
               injectedContext: dynamicRefSectionBase || undefined,
               referencedPageIds: currentReferencedPageIds.length > 0 ? currentReferencedPageIds : undefined,
+              usageMetadata: fallbackUsage,
             };
           }
         } else {
